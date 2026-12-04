@@ -8,7 +8,7 @@ Interactive Bash setup for mounting a Buffalo NAS SMB share on Ubuntu 24.04, wit
 
 此專案將 NAS 的 SMB 分享掛載至 `/mnt/nas`，使用 systemd automount 延遲連線，並在閒置 10 分鐘後自動卸載。
 
-> 下方附有去識別化的實機驗證紀錄。設備型號、網路位址、分享／掛載路徑、帳號、時間與容量數據均已省略或泛化。該次實測的掛載點與憑證路徑不同於本腳本預設值，因此驗證的是 CIFS 與 systemd automount 設定模式，不代表本腳本已在該 NAS 上完成端到端測試。
+> 下方附有去識別化的實機驗證紀錄。設備型號、網路位址、分享／掛載路徑、帳號、時間與容量數據均已省略或泛化。該次實測是手動設定，並非以此腳本完成端到端安裝。
 
 ### 功能
 
@@ -17,12 +17,13 @@ Interactive Bash setup for mounting a Buffalo NAS SMB share on Ubuntu 24.04, wit
 - 若缺少 `cifs-utils`，會先偵測 Ubuntu APT 設定中的第一個非 security 主鏡像，並允許在提示時覆寫；無法偵測時回退至 SOP 使用的台灣鏡像。僅更新 `noble main` 最小索引，不執行 `apt upgrade`，也不永久修改 APT 來源。最小來源安裝失敗時，使用完整 APT 來源前會先徵求確認；SOP 記錄慢速網路曾耗時約 78 分鐘。
 - 先以 `vers=2.1` 測試；僅在 NAS 回報不支援時才回退至 `vers=2.0`。掛載測試使用固定的 C locale 診斷訊息，降低錯誤文字受系統語言影響的機會。
 - 預設使用 `iocharset=utf8`，協助本機路徑名稱與 Unicode 檔名（例如中文）轉換。`sec=` 可指定認證模式；網域／工作群組會寫入 credentials 檔。兩者均可留空並使用 CIFS 預設協商。
-- NAS 帳密儲存於 `/root/.nas-cred`，權限為 `0600`；密碼不放在命令列、fstab 或終端輸出中。
+- NAS 帳密預設儲存於 `/root/.nas-cred`（可覆寫），權限為 `0600`；密碼不放在命令列、fstab 或終端輸出中。
 - 掛載與一般使用者讀寫測試成功後，才備份並更新 `/etc/fstab`。設定包含 `_netdev`、`nofail`、`x-systemd.automount` 和 `x-systemd.idle-timeout=600`。
+- `NAS_MOUNTPOINT` 與 `NAS_CREDENTIALS_FILE` 環境變數可覆寫預設掛載點及 credentials 路徑；systemd automount 單元名稱會依掛載點自動產生。寫入 fstab 前也會檢查同一 UNC 是否已在其他掛載點設定或掛載，避免重複。
 
 ### 限制
 
-目前腳本一次設定一個分享，掛載點固定為 `/mnt/nas`，credentials 固定為 `/root/.nas-cred`。若要改掛載點，需同步修改腳本中的常數、`mnt-nas.automount` 單元名稱及相關文件；此腳本不適用於同時管理多個分享。
+目前腳本一次設定一個分享。預設掛載點為 `/mnt/nas`，預設 credentials 路徑為 `/root/.nas-cred`；可透過環境變數覆寫。掛載點必須位於 `/mnt` 底下；credentials 路徑必須位於 `/root` 或 `/etc/samba` 底下，其目錄須由 root 擁有且不可讓群組或其他使用者寫入。路徑不可含空白。此腳本不適用於同時管理多個分享。
 
 ### 執行
 
@@ -34,16 +35,24 @@ cd Ubuntu-To-Buffalo-NAS
 bash scripts/setup-smb-mount.sh
 ```
 
-分享路徑是相對於 NAS 分享的路徑，例如 `share` 或 `share/photos`，不可含空白。NAS 帳號須有分享寫入權限，才能通過安裝前測試。
+若要使用自訂掛載點或 credentials 路徑，執行時設定環境變數，例如：
+
+```bash
+NAS_MOUNTPOINT=/mnt/example-nas NAS_CREDENTIALS_FILE=/root/.example-nas-cred bash scripts/setup-smb-mount.sh
+```
+
+分享路徑是相對於 NAS 分享的路徑，例如 `share` 或 `share/photos`，不可含空白。NAS 帳號須有分享寫入權限，才能通過安裝前測試。若同一 UNC 已在其他掛載點的 fstab 或目前的 CIFS 掛載中，腳本會停止並要求先清理舊設定。若已存在該掛載點的 automount／CIFS 掛載，請先停止 automount 並卸載後再執行；腳本會拒絕覆蓋正在使用的掛載點。
 
 ### 驗證
 
 存取掛載點會觸發 automount：
 
 ```bash
-ls -la /mnt/nas
-findmnt /mnt/nas
-systemctl show -p TimeoutIdleUSec mnt-nas.automount
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+ls -la "$MOUNTPOINT"
+findmnt "$MOUNTPOINT"
+systemctl show -p TimeoutIdleUSec "$AUTOMOUNT_UNIT"
 ```
 
 預期 CIFS 連線使用 `vers=2.1`（若 NAS 不支援則為 `vers=2.0`），一般使用者可讀寫，`TimeoutIdleUSec` 為 `10min`。離開 NAS 網路後存取掛載點可能等待網路逾時；automount 可避免開機時主動等待 NAS。
@@ -66,10 +75,19 @@ systemctl show -p TimeoutIdleUSec mnt-nas.automount
 
 ### 解除設定
 
-1. 執行 `sudo systemctl stop mnt-nas.automount` 停止 automount；若 CIFS 分享已連線，先執行 `sudo umount /mnt/nas`。
-2. 備份 `/etc/fstab` 並刪除掛載點 `/mnt/nas` 的 CIFS 行。腳本第一次使用 `/etc/fstab.bak`；若該檔已存在，則建立帶時間戳的備份。
-3. 執行 `sudo systemctl daemon-reload`。刪除 fstab 行後，systemd 不會再於開機產生此 automount。
-4. 若不再需要 NAS credentials，執行 `sudo rm -f /root/.nas-cred`。
+使用安裝時相同的環境變數計算單元名稱並解除掛載：
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+CREDENTIALS_FILE="${NAS_CREDENTIALS_FILE:-/root/.nas-cred}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+sudo systemctl stop "$AUTOMOUNT_UNIT"
+sudo umount "$MOUNTPOINT" 2>/dev/null || true
+```
+
+1. 備份 `/etc/fstab` 並刪除對應掛載點的 CIFS 行。腳本第一次使用 `/etc/fstab.bak`；若該檔已存在，則建立帶時間戳的備份。
+2. 執行 `sudo systemctl daemon-reload`。刪除 fstab 行後，systemd 不會再於開機產生此 automount。
+3. 若不再需要 NAS credentials，執行 `sudo rm -f -- "$CREDENTIALS_FILE"`。
 
 ---
 
@@ -77,7 +95,7 @@ systemctl show -p TimeoutIdleUSec mnt-nas.automount
 
 This project mounts an SMB share from a Buffalo NAS at `/mnt/nas` on Ubuntu 24.04. It uses systemd automount to connect on first access and unmounts after 10 minutes of inactivity.
 
-> An anonymized real-device validation record is included below. Device model, network address, share/mount paths, account names, timestamps, and capacity figures are omitted or generalized. The tested mount point and credentials path differed from this script's defaults, so the record validates the CIFS/systemd automount pattern—not an end-to-end run of this exact script on that NAS.
+> An anonymized real-device validation record is included below. Device model, network address, share/mount paths, account names, timestamps, and capacity figures are omitted or generalized. That test was configured manually, not installed end-to-end by this script.
 
 ### Features
 
@@ -86,12 +104,13 @@ This project mounts an SMB share from a Buffalo NAS at `/mnt/nas` on Ubuntu 24.0
 - If `cifs-utils` is missing, detects the first non-security primary mirror in Ubuntu's APT configuration and lets you override it at the prompt. If no mirror is detected, it falls back to the Taiwan mirror used by the SOP. It updates only a minimal `noble main` index, does not run `apt upgrade`, and does not permanently modify APT sources. If that minimal install fails, the script asks before updating the full configured sources; the SOP recorded about 78 minutes on a very slow connection.
 - Tests `vers=2.1` first and retries with `vers=2.0` only when the NAS reports that the protocol is unsupported. Mount diagnostics use the C locale to reduce localization-related matching issues.
 - Sets `iocharset=utf8` by default to help convert local path names to and from Unicode filenames, including Chinese names. `sec=` can select an authentication mode; an optional domain/workgroup is stored in the credentials file. Leave either blank to use CIFS defaults.
-- Stores NAS credentials in `/root/.nas-cred` with mode `0600`; the password is not placed on the command line, in `/etc/fstab`, or in terminal output.
+- Stores NAS credentials in `/root/.nas-cred` by default (overridable) with mode `0600`; the password is not placed on the command line, in `/etc/fstab`, or in terminal output.
 - Updates `/etc/fstab` only after the mount and regular-user read/write tests pass. The entry uses `_netdev`, `nofail`, `x-systemd.automount`, and `x-systemd.idle-timeout=600`.
+- `NAS_MOUNTPOINT` and `NAS_CREDENTIALS_FILE` environment variables override the default mount point and credentials path; the systemd automount unit name is generated from the mount point. Before editing fstab, the script checks whether the same UNC is already configured or mounted elsewhere.
 
 ### Scope
 
-The script configures one share only. The mount point is fixed at `/mnt/nas`, and the credentials file is fixed at `/root/.nas-cred`. If you change the mount point, also update the script constants, the `mnt-nas.automount` unit name, and the related documentation. This script is not intended to manage multiple shares at once.
+The script configures one share only. The default mount point is `/mnt/nas` and the default credentials file is `/root/.nas-cred`; both can be overridden with environment variables. Mount points must be under `/mnt`; credentials paths must be under `/root` or `/etc/samba`. The credentials directory must be root-owned and not writable by group or others. Paths cannot contain spaces. The script is not intended to manage multiple shares at once.
 
 ### Run
 
@@ -103,16 +122,24 @@ cd Ubuntu-To-Buffalo-NAS
 bash scripts/setup-smb-mount.sh
 ```
 
-Enter the share path relative to the SMB share, for example `share` or `share/photos`; spaces are not accepted. The NAS account must have write access to pass the pre-install test.
+To use a custom mount point or credentials path, set the environment variables when running the script, for example:
+
+```bash
+NAS_MOUNTPOINT=/mnt/example-nas NAS_CREDENTIALS_FILE=/root/.example-nas-cred bash scripts/setup-smb-mount.sh
+```
+
+Enter the share path relative to the SMB share, for example `share` or `share/photos`; spaces are not accepted. The NAS account must have write access to pass the pre-install test. If the same UNC is already in fstab or mounted at another path, the script stops and asks you to remove the old entry first. If the selected mount point already has an active automount/CIFS mount, stop and unmount it before running the script; it refuses to overwrite an in-use mount point.
 
 ### Verify
 
 Accessing the mount point triggers automount:
 
 ```bash
-ls -la /mnt/nas
-findmnt /mnt/nas
-systemctl show -p TimeoutIdleUSec mnt-nas.automount
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+ls -la "$MOUNTPOINT"
+findmnt "$MOUNTPOINT"
+systemctl show -p TimeoutIdleUSec "$AUTOMOUNT_UNIT"
 ```
 
 The CIFS connection should use `vers=2.1` (or `vers=2.0` if the NAS does not support 2.1), the regular user should be able to read and write, and `TimeoutIdleUSec` should be `10min`. Accessing the path while away from the NAS network may wait for a network timeout; automount avoids waiting for the NAS during boot.
@@ -135,10 +162,19 @@ The following results come from a real NAS test with identifying details removed
 
 ### Uninstall
 
-1. Run `sudo systemctl stop mnt-nas.automount` to stop the automount; if the CIFS share is connected, run `sudo umount /mnt/nas` first.
-2. Back up `/etc/fstab` and remove the CIFS entry for `/mnt/nas`. The script creates `/etc/fstab.bak` on first use, or a timestamped backup if that file already exists.
-3. Run `sudo systemctl daemon-reload`. After the fstab entry is removed, systemd will no longer generate this automount at boot.
-4. If the NAS credentials are no longer needed, run `sudo rm -f /root/.nas-cred`.
+Use the same environment variables as during setup to derive the unit name and unmount:
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+CREDENTIALS_FILE="${NAS_CREDENTIALS_FILE:-/root/.nas-cred}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+sudo systemctl stop "$AUTOMOUNT_UNIT"
+sudo umount "$MOUNTPOINT" 2>/dev/null || true
+```
+
+1. Back up `/etc/fstab` and remove the CIFS entry for that mount point. The script creates `/etc/fstab.bak` on first use, or a timestamped backup if that file already exists.
+2. Run `sudo systemctl daemon-reload`. After the fstab entry is removed, systemd will no longer generate this automount at boot.
+3. If the NAS credentials are no longer needed, run `sudo rm -f -- "$CREDENTIALS_FILE"`.
 
 ---
 

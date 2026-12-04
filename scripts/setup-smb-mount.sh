@@ -5,10 +5,11 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly MOUNTPOINT='/mnt/nas'
-readonly CREDENTIALS_FILE='/root/.nas-cred'
+MOUNTPOINT=${NAS_MOUNTPOINT:-/mnt/nas}
+CREDENTIALS_FILE=${NAS_CREDENTIALS_FILE:-/root/.nas-cred}
 readonly DEFAULT_APT_MIRROR='http://tw.archive.ubuntu.com/ubuntu'
 CREDENTIALS_TMP=''
+AUTOMOUNT_UNIT=''
 
 cleanup_credentials_temp() {
     if [[ -n ${CREDENTIALS_TMP:-} ]]; then
@@ -22,6 +23,24 @@ trap cleanup_credentials_temp EXIT
 die() {
     printf '錯誤：%s\n' "$*" >&2
     exit 1
+}
+
+validate_config_paths() {
+    [[ $MOUNTPOINT =~ ^/mnt/[A-Za-z0-9._/-]+$ && $MOUNTPOINT != */ && $MOUNTPOINT != *//* ]] || \
+        die 'NAS_MOUNTPOINT 必須是 /mnt 底下的絕對路徑，且不可含空白、逗號或特殊字元。'
+    [[ "/$MOUNTPOINT/" != *'/../'* && "/$MOUNTPOINT/" != *'/./'* ]] || \
+        die 'NAS_MOUNTPOINT 不可包含 . 或 .. 路徑段。'
+
+    [[ $CREDENTIALS_FILE =~ ^/[A-Za-z0-9._/-]+$ && $CREDENTIALS_FILE != / && $CREDENTIALS_FILE != */ && $CREDENTIALS_FILE != *//* ]] || \
+        die 'NAS_CREDENTIALS_FILE 必須是非根目錄的絕對檔案路徑，且不可含空白、逗號或特殊字元。'
+    [[ "/$CREDENTIALS_FILE/" != *'/../'* && "/$CREDENTIALS_FILE/" != *'/./'* ]] || \
+        die 'NAS_CREDENTIALS_FILE 不可包含 . 或 .. 路徑段。'
+    case $CREDENTIALS_FILE in
+        /root/*|/etc/samba/*) ;;
+        *) die 'NAS_CREDENTIALS_FILE 必須位於 /root 或 /etc/samba 底下。' ;;
+    esac
+    [[ $CREDENTIALS_FILE != "$MOUNTPOINT" && $CREDENTIALS_FILE != "$MOUNTPOINT/"* ]] || \
+        die 'credentials 檔不可放在 NAS 掛載點之下。'
 }
 
 confirm() {
@@ -44,7 +63,8 @@ script_path() {
 }
 
 elevate_if_needed() {
-    local script original_uid original_gid has_sudo
+    local script original_uid original_gid has_sudo quoted_mount quoted_credentials su_env=''
+    local -a sudo_env=()
     [[ $EUID -eq 0 ]] && return 0
 
     require_tty
@@ -56,7 +76,9 @@ elevate_if_needed() {
     read -r -p '這個 Ubuntu 帳號有 sudo 權限嗎？[Y/n] ' has_sudo || die '無法讀取輸入。'
     if [[ -z $has_sudo || $has_sudo =~ ^[Yy]$ ]]; then
         if sudo -v; then
-            exec sudo bash "$script" --root "$original_uid" "$original_gid"
+            [[ -z ${NAS_MOUNTPOINT:-} ]] || sudo_env+=("NAS_MOUNTPOINT=$NAS_MOUNTPOINT")
+            [[ -z ${NAS_CREDENTIALS_FILE:-} ]] || sudo_env+=("NAS_CREDENTIALS_FILE=$NAS_CREDENTIALS_FILE")
+            exec sudo env "${sudo_env[@]}" bash "$script" --root "$original_uid" "$original_gid"
         fi
         printf 'sudo 驗證失敗，或此帳號不在 sudoers。\n' >&2
     elif [[ ! $has_sudo =~ ^[Nn]$ ]]; then
@@ -65,9 +87,16 @@ elevate_if_needed() {
 
     printf '若帳號沒有 sudo 權限，必須透過 su 提供 root 密碼；單獨的 sudo 密碼不會授予 sudoers 權限。\n'
     confirm '現在以 su 取得 root 權限？' no || die '需要 root 權限，已停止。'
-    # printf %q quotes the script path for the shell started by su. The numeric
-    # uid/gid are safe arguments and preserve the invoking user's file ownership.
-    exec su -c "exec bash $(printf '%q' "$script") --root $original_uid $original_gid" root
+    # printf %q safely preserves the script and non-secret path overrides in su's shell.
+    if [[ -n ${NAS_MOUNTPOINT:-} ]]; then
+        printf -v quoted_mount '%q' "$NAS_MOUNTPOINT"
+        su_env+=" NAS_MOUNTPOINT=$quoted_mount"
+    fi
+    if [[ -n ${NAS_CREDENTIALS_FILE:-} ]]; then
+        printf -v quoted_credentials '%q' "$NAS_CREDENTIALS_FILE"
+        su_env+=" NAS_CREDENTIALS_FILE=$quoted_credentials"
+    fi
+    exec su -c "exec env$su_env bash $(printf '%q' "$script") --root $original_uid $original_gid" root
 }
 
 valid_ipv4() {
@@ -211,13 +240,23 @@ prompt_connection() {
 }
 
 write_credentials() {
+    local credential_dir directory_owner directory_mode
+    [[ ! -L $CREDENTIALS_FILE ]] || die 'credentials 路徑不可是符號連結。'
+    [[ ! -e $CREDENTIALS_FILE || -f $CREDENTIALS_FILE ]] || die 'credentials 路徑若已存在，必須是一般檔案。'
     if [[ -e $CREDENTIALS_FILE ]]; then
         printf '已存在 %s。替換會更新此掛載設定使用的 NAS 帳密。\n' "$CREDENTIALS_FILE"
         confirm '是否取代現有 credentials 檔？' no || die '保留現有檔案，已停止。'
     fi
 
     umask 077
-    CREDENTIALS_TMP=$(mktemp /root/.nas-cred.XXXXXX)
+    credential_dir=$(dirname -- "$CREDENTIALS_FILE")
+    mkdir -p -- "$credential_dir"
+    directory_owner=$(stat -c '%u' -- "$credential_dir")
+    directory_mode=$(stat -c '%a' -- "$credential_dir")
+    [[ $directory_owner == 0 ]] || die 'credentials 檔所在目錄必須由 root 擁有。'
+    (( (8#$directory_mode & 0022) == 0 )) || die 'credentials 檔所在目錄不可允許群組或其他使用者寫入。'
+
+    CREDENTIALS_TMP=$(mktemp "${CREDENTIALS_FILE}.tmp.XXXXXX")
     {
         printf 'username=%s\n' "$NAS_USER"
         if [[ -n ${SMB_DOMAIN:-} ]]; then
@@ -293,9 +332,27 @@ test_mount() {
     printf '測試成功：vers=%s，使用者 %s 可讀寫。\n' "$SMB_VERSION" "$TARGET_USER"
 }
 
+check_duplicate_unc() {
+    local fstab=$1 configured_mounts active_mounts
+    configured_mounts=$(awk -v src="$UNC" -v target="$MOUNTPOINT" \
+        'NF >= 3 && $1 !~ /^#/ && $1 == src && $2 != target { print $2 }' "$fstab" || true)
+    if [[ -n $configured_mounts ]]; then
+        die "同一個 NAS 分享已在 /etc/fstab 設定到其他掛載點：$configured_mounts。請先移除舊設定，避免重複掛載。"
+    fi
+
+    active_mounts=$(findmnt --noheadings --types cifs --output SOURCE,TARGET 2>/dev/null | \
+        awk -v src="$UNC" -v target="$MOUNTPOINT" '$1 == src && $2 != target { print $2 }' || true)
+    if [[ -n $active_mounts ]]; then
+        die "同一個 NAS 分享目前已掛載在其他位置：$active_mounts。請先卸載舊掛載，避免重複掛載。"
+    fi
+}
+
 update_fstab() {
-    local fstab=/etc/fstab existing backup tmp options line
+    local fstab=/etc/fstab existing backup tmp options line automount_unit
     command -v systemctl >/dev/null 2>&1 || die '找不到 systemctl；不會修改 /etc/fstab。'
+    command -v systemd-escape >/dev/null 2>&1 || die '找不到 systemd-escape；不會修改 /etc/fstab。'
+    automount_unit=$(systemd-escape -p --suffix=automount "$MOUNTPOINT") || die '無法產生 systemd automount 單元名稱。'
+    AUTOMOUNT_UNIT=$automount_unit
     existing=$(awk -v mp="$MOUNTPOINT" 'NF >= 2 && $1 !~ /^#/ && $2 == mp { print; found=1 } END { if (!found) exit 1 }' "$fstab" || true)
     if [[ -n $existing ]]; then
         printf '以下 /etc/fstab 設定已使用掛載點 %s：\n%s\n' "$MOUNTPOINT" "$existing"
@@ -320,8 +377,8 @@ update_fstab() {
     mv -f -- "$tmp" "$fstab"
 
     systemctl daemon-reload || die 'systemctl daemon-reload 失敗；fstab 已寫入，請檢查 systemd。'
-    systemctl start mnt-nas.automount || die '啟動 mnt-nas.automount 失敗；fstab 已寫入，請執行 systemctl status mnt-nas.automount 檢查。'
-    printf '已啟動 mnt-nas.automount；fstab 會使它在開機時自動建立，閒置 10 分鐘後自動卸載。\n'
+    systemctl start "$AUTOMOUNT_UNIT" || die "啟動 $AUTOMOUNT_UNIT 失敗；fstab 已寫入，請執行 systemctl status $AUTOMOUNT_UNIT 檢查。"
+    printf '已啟動 %s；fstab 會使它在開機時自動建立，閒置 10 分鐘後自動卸載。\n' "$AUTOMOUNT_UNIT"
 }
 
 main() {
@@ -333,6 +390,7 @@ main() {
         ROOT_TARGET_GID=${3:-}
     fi
 
+    validate_config_paths
     elevate_if_needed
     require_tty
     [[ -r $os_release ]] || die '找不到 /etc/os-release。'
@@ -347,6 +405,7 @@ main() {
 
     resolve_target_user
     prompt_connection
+    check_duplicate_unc /etc/fstab
     check_cifs_environment
     write_credentials
     test_mount
@@ -356,6 +415,7 @@ main() {
     printf 'NAS credentials：%s（root:root，權限 600）\n' "$CREDENTIALS_FILE"
     printf '掛載來源：%s\n' "$UNC"
     printf '下次確認：執行 ls -la %s 觸發 automount，再用 findmnt %s 檢查 CIFS。\n' "$MOUNTPOINT" "$MOUNTPOINT"
+    printf 'systemd automount 單元：%s\n' "$AUTOMOUNT_UNIT"
     printf '若要測試一般使用者寫入，可建立並刪除 %s/test-write。\n' "$MOUNTPOINT"
 }
 
