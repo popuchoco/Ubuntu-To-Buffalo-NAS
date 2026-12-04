@@ -1,25 +1,32 @@
 # Ubuntu 24.04 to Buffalo NAS (SMB/CIFS)
 
-以互動式 Bash 腳本設定 Ubuntu 24.04 將 SMB 分享掛載至 `/mnt/nas`，並使用 systemd automount 延遲連線、閒置 10 分鐘自動卸載。
+Interactive Bash setup for mounting a Buffalo NAS SMB share on Ubuntu 24.04, with secure credentials and systemd on-demand automount.
 
-> 腳本依據此專案的 Ubuntu 24.04 掛載 SOP 編寫。開發環境沒有可供驗證的 Buffalo NAS；請在 NAS 可連線的 Ubuntu 主機上執行並完成下方驗證。
+---
 
-## 功能
+## 繁體中文
 
-- 啟動時詢問 NAS IPv4、分享路徑、NAS 使用者名稱及隱藏輸入的密碼。
-- 先確認 sudo/root 權限。沒有 sudo 權限時，可透過 `su` 輸入 root 密碼；一般 sudo 密碼本身不能授予 sudoers 權限。
-- 明確檢查 Ubuntu 24.04、`mount.cifs`/`cifs-utils` 和核心 CIFS 支援。
-- 若缺少 `cifs-utils`，先從 Ubuntu APT 設定偵測主鏡像（可在提示時覆寫；偵測不到時回退至 SOP 使用的台灣鏡像），再用 `noble main` 最小索引安裝；不執行 `apt upgrade`，不永久改寫 APT 來源。若最小來源失敗，只有在使用者確認後才改用目前完整來源更新。
-- 先測試 `vers=2.1`；僅在 NAS 回報不支援時才回退至 `vers=2.0`。
-- 預設加入 `iocharset=utf8`，供中文等 Unicode 檔名使用；網域/工作群組與 `sec=` 安全模式可選填，留空時使用 CIFS 預設協商。
-- credentials 儲存在 `/root/.nas-cred`，權限為 `0600`；密碼不放在命令列、fstab 或終端輸出中。
-- 先測試掛載及一般使用者的讀寫，再備份並更新 `/etc/fstab`；使用 `_netdev`、`nofail`、`x-systemd.automount` 及 `x-systemd.idle-timeout=600`。
+此專案將 NAS 的 SMB 分享掛載至 `/mnt/nas`，使用 systemd automount 延遲連線，並在閒置 10 分鐘後自動卸載。
 
-目前腳本一次設定一個分享，掛載點固定為 `/mnt/nas`，credentials 固定為 `/root/.nas-cred`。若要改掛載點，需自行修改腳本中的常數並同步更新對應的 systemd automount 單元名稱及文件；不要同時用此腳本管理多個分享。
+> 腳本依據 Ubuntu 24.04 掛載 SOP 編寫。開發環境沒有可供驗證的 Buffalo NAS；首次執行會先測試掛載與一般使用者讀寫，仍建議在實際設備上驗證。
 
-## 執行方式
+### 功能
 
-在 Ubuntu 24.04 終端機中執行（請在 NAS 所在網路內）：
+- 啟動時詢問 NAS IPv4、分享路徑、NAS 使用者名稱與隱藏輸入的密碼；網域／工作群組與 `sec=` 安全模式可選填。
+- 檢查 sudo/root 權限、Ubuntu 24.04、`mount.cifs`／`cifs-utils` 與核心 CIFS 支援。沒有 sudo 權限時，需透過 `su` 提供 root 密碼；一般帳號的 sudo 密碼不會授予 sudoers 權限。
+- 若缺少 `cifs-utils`，會先偵測 Ubuntu APT 設定中的第一個非 security 主鏡像，並允許在提示時覆寫；無法偵測時回退至 SOP 使用的台灣鏡像。僅更新 `noble main` 最小索引，不執行 `apt upgrade`，也不永久修改 APT 來源。最小來源安裝失敗時，使用完整 APT 來源前會先徵求確認；SOP 記錄慢速網路曾耗時約 78 分鐘。
+- 先以 `vers=2.1` 測試；僅在 NAS 回報不支援時才回退至 `vers=2.0`。掛載測試使用固定的 C locale 診斷訊息，降低錯誤文字受系統語言影響的機會。
+- 預設使用 `iocharset=utf8`，協助本機路徑名稱與 Unicode 檔名（例如中文）轉換。`sec=` 可指定認證模式；網域／工作群組會寫入 credentials 檔。兩者均可留空並使用 CIFS 預設協商。
+- NAS 帳密儲存於 `/root/.nas-cred`，權限為 `0600`；密碼不放在命令列、fstab 或終端輸出中。
+- 掛載與一般使用者讀寫測試成功後，才備份並更新 `/etc/fstab`。設定包含 `_netdev`、`nofail`、`x-systemd.automount` 和 `x-systemd.idle-timeout=600`。
+
+### 限制
+
+目前腳本一次設定一個分享，掛載點固定為 `/mnt/nas`，credentials 固定為 `/root/.nas-cred`。若要改掛載點，需同步修改腳本中的常數、`mnt-nas.automount` 單元名稱及相關文件；此腳本不適用於同時管理多個分享。
+
+### 執行
+
+請在 NAS 所在網路的 Ubuntu 24.04 終端機執行：
 
 ```bash
 git clone https://github.com/popuchoco/Ubuntu-To-Buffalo-NAS.git
@@ -27,13 +34,11 @@ cd Ubuntu-To-Buffalo-NAS
 bash scripts/setup-smb-mount.sh
 ```
 
-腳本會在安裝 `cifs-utils` 前告知 CIFS/SMB 環境檢查結果。若需要 APT，預設只抓取 SOP 指定的最小索引；若這一步失敗，使用完整 APT 來源前會先徵求確認，因為在極慢網路上可能耗時很久。
+分享路徑是相對於 NAS 分享的路徑，例如 `share` 或 `share/photos`，不可含空白。NAS 帳號須有分享寫入權限，才能通過安裝前測試。
 
-輸入的分享路徑是相對於 NAS 的 SMB 分享，例如 `share` 或 `share/photos`，不可含空白。一般使用者需能以該 NAS 帳號對分享寫入，才能通過安裝前測試。`sec=` 與網域/工作群組均可留空；只有 NAS 管理員要求時才指定。
+### 驗證
 
-## 驗證
-
-安裝完成後，存取掛載點會觸發 automount：
+存取掛載點會觸發 automount：
 
 ```bash
 ls -la /mnt/nas
@@ -41,15 +46,70 @@ findmnt /mnt/nas
 systemctl show -p TimeoutIdleUSec mnt-nas.automount
 ```
 
-預期 CIFS 連線使用 `vers=2.1`（或 NAS 不支援時的 `vers=2.0`），一般使用者可讀寫，`TimeoutIdleUSec` 為 `10min`。離開 NAS 網路後，存取掛載點可能等待網路逾時；閒置卸載設定可避免開機時主動等待 NAS。
+預期 CIFS 連線使用 `vers=2.1`（若 NAS 不支援則為 `vers=2.0`），一般使用者可讀寫，`TimeoutIdleUSec` 為 `10min`。離開 NAS 網路後存取掛載點可能等待網路逾時；automount 可避免開機時主動等待 NAS。
 
-## 解除設定
+### 解除設定
 
-1. 備份 `/etc/fstab`（腳本第一次使用 `/etc/fstab.bak`，若該檔已存在則使用帶時間戳的備份）。
-2. 編輯 `/etc/fstab`，刪除掛載點 `/mnt/nas` 的 CIFS 行。
-3. 執行 `sudo systemctl stop mnt-nas.automount`（若仍啟動中）及 `sudo systemctl daemon-reload`；刪除 fstab 行後，systemd 不會再於開機產生此 automount。
+1. 執行 `sudo systemctl stop mnt-nas.automount` 停止 automount；若 CIFS 分享已連線，先執行 `sudo umount /mnt/nas`。
+2. 備份 `/etc/fstab` 並刪除掛載點 `/mnt/nas` 的 CIFS 行。腳本第一次使用 `/etc/fstab.bak`；若該檔已存在，則建立帶時間戳的備份。
+3. 執行 `sudo systemctl daemon-reload`。刪除 fstab 行後，systemd 不會再於開機產生此 automount。
 4. 若不再需要 NAS credentials，執行 `sudo rm -f /root/.nas-cred`。
 
-## 授權
+---
 
-本專案以 Apache License 2.0 發佈，詳見 [LICENSE](LICENSE)。
+## English
+
+This project mounts an SMB share from a Buffalo NAS at `/mnt/nas` on Ubuntu 24.04. It uses systemd automount to connect on first access and unmounts after 10 minutes of inactivity.
+
+> The script follows the Ubuntu 24.04 mounting SOP. No Buffalo NAS was available in the development environment. The script tests the mount and the regular user's read/write access before changing `/etc/fstab`; validation on the target NAS is still recommended.
+
+### Features
+
+- Prompts for the NAS IPv4 address, share path, username, and a hidden password. Domain/workgroup and `sec=` security mode are optional.
+- Checks sudo/root access, Ubuntu 24.04, `mount.cifs`/`cifs-utils`, and kernel CIFS support. Without sudo access, a root password must be supplied through `su`; a regular account's sudo password does not grant sudoers privileges.
+- If `cifs-utils` is missing, detects the first non-security primary mirror in Ubuntu's APT configuration and lets you override it at the prompt. If no mirror is detected, it falls back to the Taiwan mirror used by the SOP. It updates only a minimal `noble main` index, does not run `apt upgrade`, and does not permanently modify APT sources. If that minimal install fails, the script asks before updating the full configured sources; the SOP recorded about 78 minutes on a very slow connection.
+- Tests `vers=2.1` first and retries with `vers=2.0` only when the NAS reports that the protocol is unsupported. Mount diagnostics use the C locale to reduce localization-related matching issues.
+- Sets `iocharset=utf8` by default to help convert local path names to and from Unicode filenames, including Chinese names. `sec=` can select an authentication mode; an optional domain/workgroup is stored in the credentials file. Leave either blank to use CIFS defaults.
+- Stores NAS credentials in `/root/.nas-cred` with mode `0600`; the password is not placed on the command line, in `/etc/fstab`, or in terminal output.
+- Updates `/etc/fstab` only after the mount and regular-user read/write tests pass. The entry uses `_netdev`, `nofail`, `x-systemd.automount`, and `x-systemd.idle-timeout=600`.
+
+### Scope
+
+The script configures one share only. The mount point is fixed at `/mnt/nas`, and the credentials file is fixed at `/root/.nas-cred`. If you change the mount point, also update the script constants, the `mnt-nas.automount` unit name, and the related documentation. This script is not intended to manage multiple shares at once.
+
+### Run
+
+Run this from an Ubuntu 24.04 terminal while connected to the NAS network:
+
+```bash
+git clone https://github.com/popuchoco/Ubuntu-To-Buffalo-NAS.git
+cd Ubuntu-To-Buffalo-NAS
+bash scripts/setup-smb-mount.sh
+```
+
+Enter the share path relative to the SMB share, for example `share` or `share/photos`; spaces are not accepted. The NAS account must have write access to pass the pre-install test.
+
+### Verify
+
+Accessing the mount point triggers automount:
+
+```bash
+ls -la /mnt/nas
+findmnt /mnt/nas
+systemctl show -p TimeoutIdleUSec mnt-nas.automount
+```
+
+The CIFS connection should use `vers=2.1` (or `vers=2.0` if the NAS does not support 2.1), the regular user should be able to read and write, and `TimeoutIdleUSec` should be `10min`. Accessing the path while away from the NAS network may wait for a network timeout; automount avoids waiting for the NAS during boot.
+
+### Uninstall
+
+1. Run `sudo systemctl stop mnt-nas.automount` to stop the automount; if the CIFS share is connected, run `sudo umount /mnt/nas` first.
+2. Back up `/etc/fstab` and remove the CIFS entry for `/mnt/nas`. The script creates `/etc/fstab.bak` on first use, or a timestamped backup if that file already exists.
+3. Run `sudo systemctl daemon-reload`. After the fstab entry is removed, systemd will no longer generate this automount at boot.
+4. If the NAS credentials are no longer needed, run `sudo rm -f /root/.nas-cred`.
+
+---
+
+## License / 授權
+
+Released under the Apache License 2.0. See [LICENSE](LICENSE).
