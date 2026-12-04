@@ -8,7 +8,7 @@ Interactive Bash setup for mounting a Buffalo NAS SMB share on Ubuntu 24.04, wit
 
 此專案將 NAS 的 SMB 分享掛載至 `/mnt/nas`，使用 systemd automount 延遲連線，並在閒置 10 分鐘後自動卸載。
 
-> 腳本依據 Ubuntu 24.04 掛載 SOP 編寫。開發環境沒有可供驗證的 Buffalo NAS；首次執行會先測試掛載與一般使用者讀寫，仍建議在實際設備上驗證。
+> 下方附有去識別化的實機驗證紀錄。設備型號、網路位址、分享／掛載路徑、帳號、時間與容量數據均已省略或泛化。該次實測的掛載點與憑證路徑不同於本腳本預設值，因此驗證的是 CIFS 與 systemd automount 設定模式，不代表本腳本已在該 NAS 上完成端到端測試。
 
 ### 功能
 
@@ -48,6 +48,22 @@ systemctl show -p TimeoutIdleUSec mnt-nas.automount
 
 預期 CIFS 連線使用 `vers=2.1`（若 NAS 不支援則為 `vers=2.0`），一般使用者可讀寫，`TimeoutIdleUSec` 為 `10min`。離開 NAS 網路後存取掛載點可能等待網路逾時；automount 可避免開機時主動等待 NAS。
 
+### 實機驗證（去識別化）
+
+以下紀錄來自一次實際 NAS 測試，識別資料已移除。設定格式如下，所有尖括號欄位均為泛化佔位符：
+
+```fstab
+//<NAS_IP>/<SHARE>/<SUBDIRECTORY> <MOUNTPOINT> cifs credentials=<ROOT_ONLY_CREDENTIALS_FILE>,vers=2.1,uid=<LOCAL_UID>,gid=<LOCAL_GID>,file_mode=0664,dir_mode=0775,_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600 0 0
+```
+
+- NAS 區網連線可達；開機後 systemd automount 啟動。
+- 閒置時沒有 CIFS 掛載是預期行為；存取掛載點後會觸發 `.mount` 單元並建立 CIFS 掛載。
+- 一般使用者建立、讀回及刪除測試檔均成功；檔案 UID/GID 對應到設定的本機使用者。
+- `df` 顯示的是底層檔案系統容量與使用量，不代表單一子目錄的大小；實測目標子目錄為空，容量數字不公開。
+- 實測確認 SMB 2.1 可用；SMB 3.0 未在該次測試驗證。若 NAS 支援其他版本，應另行測試掛載與讀寫後再變更設定。
+- 原測試使用了 NAS 管理權限帳號；正式使用建議建立僅能存取目標分享的專用帳號，並妥善保護 root-only credentials 檔。
+- `findmnt -t cifs` 在閒置卸載期間可能沒有結果；可查看 automount 單元狀態，或存取掛載點觸發掛載後再檢查。
+
 ### 解除設定
 
 1. 執行 `sudo systemctl stop mnt-nas.automount` 停止 automount；若 CIFS 分享已連線，先執行 `sudo umount /mnt/nas`。
@@ -61,7 +77,7 @@ systemctl show -p TimeoutIdleUSec mnt-nas.automount
 
 This project mounts an SMB share from a Buffalo NAS at `/mnt/nas` on Ubuntu 24.04. It uses systemd automount to connect on first access and unmounts after 10 minutes of inactivity.
 
-> The script follows the Ubuntu 24.04 mounting SOP. No Buffalo NAS was available in the development environment. The script tests the mount and the regular user's read/write access before changing `/etc/fstab`; validation on the target NAS is still recommended.
+> An anonymized real-device validation record is included below. Device model, network address, share/mount paths, account names, timestamps, and capacity figures are omitted or generalized. The tested mount point and credentials path differed from this script's defaults, so the record validates the CIFS/systemd automount pattern—not an end-to-end run of this exact script on that NAS.
 
 ### Features
 
@@ -100,6 +116,22 @@ systemctl show -p TimeoutIdleUSec mnt-nas.automount
 ```
 
 The CIFS connection should use `vers=2.1` (or `vers=2.0` if the NAS does not support 2.1), the regular user should be able to read and write, and `TimeoutIdleUSec` should be `10min`. Accessing the path while away from the NAS network may wait for a network timeout; automount avoids waiting for the NAS during boot.
+
+### Real-device validation (anonymized)
+
+The following results come from a real NAS test with identifying details removed. The fstab template below uses generalized placeholders in angle brackets:
+
+```fstab
+//<NAS_IP>/<SHARE>/<SUBDIRECTORY> <MOUNTPOINT> cifs credentials=<ROOT_ONLY_CREDENTIALS_FILE>,vers=2.1,uid=<LOCAL_UID>,gid=<LOCAL_GID>,file_mode=0664,dir_mode=0775,_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600 0 0
+```
+
+- The NAS was reachable on the local network, and the systemd automount unit started at boot.
+- No CIFS mount while idle is expected; accessing the mount point triggers the `.mount` unit and creates the CIFS mount.
+- The regular user successfully created, read back, and deleted a test file; file UID/GID mapped to the configured local user.
+- `df` reports the backing filesystem's capacity and usage, not the size of an individual subdirectory. The tested target subdirectory was empty; capacity figures are not published.
+- SMB 2.1 was confirmed working. SMB 3.0 was not tested in that run. If the NAS supports another dialect, test mounting and read/write access before changing the configuration.
+- The original test used a NAS account with administrative privileges. For production, use a dedicated account limited to the target share and protect the root-only credentials file.
+- `findmnt -t cifs` may return no result while idle unmounting is in effect. Check the automount unit or access the mount point to trigger the CIFS mount before inspecting it.
 
 ### Uninstall
 
