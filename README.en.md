@@ -53,6 +53,29 @@ systemctl show -p TimeoutIdleUSec "$AUTOMOUNT_UNIT"
 
 The CIFS connection should use `vers=2.1` (or `vers=2.0` if the NAS does not support 2.1), the regular user should be able to read and write, and `TimeoutIdleUSec` should be `10min`. Accessing the path while away from the NAS network may wait for a network timeout; automount avoids waiting for the NAS during boot.
 
+### Applying fstab option changes
+
+After editing `/etc/fstab`, run `daemon-reload`. To remount and apply new options, stop the `.mount` unit while leaving the `.automount` unit active. Do not run `umount` directly on an active automount path: it may detach autofs itself, leaving only the local empty directory temporarily and causing the automount unit to fail.
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+MOUNT_UNIT=$(systemd-escape -p --suffix=mount "$MOUNTPOINT")
+sudo systemctl daemon-reload
+sudo systemctl stop "$MOUNT_UNIT"   # Stop CIFS while keeping automount active
+ls "$MOUNTPOINT" >/dev/null         # Trigger the mount again
+findmnt -t cifs -no OPTIONS "$MOUNTPOINT"
+```
+
+If the automount unit has already failed after a manual unmount, recover it before accessing the path:
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+sudo systemctl reset-failed "$AUTOMOUNT_UNIT"
+sudo systemctl start "$AUTOMOUNT_UNIT"
+ls "$MOUNTPOINT" >/dev/null
+```
+
 ### Real-device validation (anonymized)
 
 The following results come from a real NAS test with identifying details removed. The fstab template below uses generalized placeholders in angle brackets:
@@ -64,6 +87,7 @@ The following results come from a real NAS test with identifying details removed
 - The NAS was reachable on the local network, and the systemd automount unit started at boot.
 - No CIFS mount while idle is expected; accessing the mount point triggers the `.mount` unit and creates the CIFS mount.
 - The regular user successfully created, read back, and deleted a test file; file UID/GID mapped to the configured local user.
+- After `iocharset=utf8` was added to the existing fstab entry and the share was remounted, `findmnt` confirmed the option was active; creating, reading, and deleting a file with a Chinese filename and contents succeeded.
 - `df` reports the backing filesystem's capacity and usage, not the size of an individual subdirectory. The tested target subdirectory was empty; capacity figures are not published.
 - SMB 2.1 was confirmed working. SMB 3.0 was not tested in that run. If the NAS supports another dialect, test mounting and read/write access before changing the configuration.
 - The original test used a NAS account with administrative privileges. For production, use a dedicated account limited to the target share and protect the root-only credentials file.

@@ -53,6 +53,29 @@ systemctl show -p TimeoutIdleUSec "$AUTOMOUNT_UNIT"
 
 預期 CIFS 連線使用 `vers=2.1`（若 NAS 不支援則為 `vers=2.0`），一般使用者可讀寫，`TimeoutIdleUSec` 為 `10min`。離開 NAS 網路後存取掛載點可能等待網路逾時；automount 可避免開機時主動等待 NAS。
 
+### 套用 fstab 選項變更
+
+修改 `/etc/fstab` 後先執行 `daemon-reload`。若要重新掛載以套用新選項，請停止 `.mount` 單元，保留 `.automount` 單元運作；不要直接對 automount 掛載點執行 `umount`，否則可能卸掉 autofs 本身，讓掛載點暫時只剩本機空目錄，且 automount 單元進入 failed 狀態。
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+MOUNT_UNIT=$(systemd-escape -p --suffix=mount "$MOUNTPOINT")
+sudo systemctl daemon-reload
+sudo systemctl stop "$MOUNT_UNIT"   # 停止 CIFS，保留 automount
+ls "$MOUNTPOINT" >/dev/null         # 再次觸發掛載
+findmnt -t cifs -no OPTIONS "$MOUNTPOINT"
+```
+
+若 automount 單元已因手動卸載而失敗，先恢復它再存取掛載點：
+
+```bash
+MOUNTPOINT="${NAS_MOUNTPOINT:-/mnt/nas}"
+AUTOMOUNT_UNIT=$(systemd-escape -p --suffix=automount "$MOUNTPOINT")
+sudo systemctl reset-failed "$AUTOMOUNT_UNIT"
+sudo systemctl start "$AUTOMOUNT_UNIT"
+ls "$MOUNTPOINT" >/dev/null
+```
+
 ## 實機驗證（去識別化）
 
 以下紀錄來自一次實際 NAS 測試，識別資料已移除。設定格式如下，所有尖括號欄位均為泛化佔位符：
@@ -64,6 +87,7 @@ systemctl show -p TimeoutIdleUSec "$AUTOMOUNT_UNIT"
 - NAS 區網連線可達；開機後 systemd automount 啟動。
 - 閒置時沒有 CIFS 掛載是預期行為；存取掛載點後會觸發 `.mount` 單元並建立 CIFS 掛載。
 - 一般使用者建立、讀回及刪除測試檔均成功；檔案 UID/GID 對應到設定的本機使用者。
+- 在既有 fstab 規則加入 `iocharset=utf8` 並重新掛載後，`findmnt` 確認選項已生效；中文檔名及中文內容的建立、讀回與刪除測試均成功。
 - `df` 顯示的是底層檔案系統容量與使用量，不代表單一子目錄的大小；實測目標子目錄為空，容量數字不公開。
 - 實測確認 SMB 2.1 可用；SMB 3.0 未在該次測試驗證。若 NAS 支援其他版本，應另行測試掛載與讀寫後再變更設定。
 - 原測試使用了 NAS 管理權限帳號；正式使用建議建立僅能存取目標分享的專用帳號，並妥善保護 root-only credentials 檔。
