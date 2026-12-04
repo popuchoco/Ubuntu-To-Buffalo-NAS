@@ -7,7 +7,7 @@ IFS=$'\n\t'
 
 readonly MOUNTPOINT='/mnt/nas'
 readonly CREDENTIALS_FILE='/root/.nas-cred'
-readonly APT_MIRROR='http://tw.archive.ubuntu.com/ubuntu'
+readonly DEFAULT_APT_MIRROR='http://tw.archive.ubuntu.com/ubuntu'
 CREDENTIALS_TMP=''
 
 cleanup_credentials_temp() {
@@ -80,8 +80,25 @@ valid_ipv4() {
     done
 }
 
+detect_apt_mirror() {
+    local mirror=''
+    if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
+        mirror=$(awk 'tolower($1) == "uris:" { for (i = 2; i <= NF; i++) if ($i !~ /security\.ubuntu\.com/) { print $i; exit } }' /etc/apt/sources.list.d/ubuntu.sources || true)
+    fi
+    if [[ -z $mirror && -r /etc/apt/sources.list ]]; then
+        mirror=$(awk '$1 == "deb" && $2 !~ /security\.ubuntu\.com/ { print $2; exit }' /etc/apt/sources.list || true)
+    fi
+    printf '%s' "${mirror:-$DEFAULT_APT_MIRROR}"
+}
+
 install_cifs_utils() {
-    local codename=$1 source_file apt_ok=0
+    local codename=$1 source_file apt_ok=0 default_mirror mirror_input
+    default_mirror=$(detect_apt_mirror)
+    read -r -p "最小 APT 索引使用的鏡像 URI [${default_mirror}]（直接 Enter 使用預設）：" mirror_input || die '無法讀取 APT 鏡像。'
+    APT_MIRROR=${mirror_input:-$default_mirror}
+    [[ $APT_MIRROR =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/+-]*)?$ ]] || \
+        die 'APT 鏡像必須是有效的 http(s) URI，例如 https://archive.ubuntu.com/ubuntu。'
+
     source_file=$(mktemp)
     trap 'rm -f -- "${source_file:-}"' RETURN
     printf 'deb %s %s main\n' "$APT_MIRROR" "$codename" > "$source_file"
@@ -177,6 +194,15 @@ prompt_connection() {
 
     read -r -p 'NAS 使用者名稱：' NAS_USER || die '無法讀取 NAS 使用者名稱。'
     [[ -n $NAS_USER ]] || die 'NAS 使用者名稱不可為空。'
+    read -r -p 'NAS 網域/工作群組（選填，留空略過）：' SMB_DOMAIN || die '無法讀取網域/工作群組。'
+    if [[ -n $SMB_DOMAIN && ! $SMB_DOMAIN =~ ^[A-Za-z0-9._-]+$ ]]; then
+        die '網域/工作群組只接受英數字、點、底線與連字號。'
+    fi
+    read -r -p 'SMB sec 安全模式（選填，留空使用系統預設）：' SMB_SEC || die '無法讀取 SMB 安全模式。'
+    if [[ -n $SMB_SEC && ! $SMB_SEC =~ ^[A-Za-z0-9_-]+$ ]]; then
+        die 'sec 安全模式只接受英數字、底線與連字號。'
+    fi
+    SMB_SEC=${SMB_SEC,,}
     read -r -s -p 'NAS 密碼（輸入不會顯示）：' NAS_PASSWORD || die '無法讀取 NAS 密碼。'
     printf '\n'
     [[ -n $NAS_PASSWORD ]] || die 'NAS 密碼不可為空。'
@@ -194,6 +220,9 @@ write_credentials() {
     CREDENTIALS_TMP=$(mktemp /root/.nas-cred.XXXXXX)
     {
         printf 'username=%s\n' "$NAS_USER"
+        if [[ -n ${SMB_DOMAIN:-} ]]; then
+            printf 'domain=%s\n' "$SMB_DOMAIN"
+        fi
         printf 'password=%s\n' "$NAS_PASSWORD"
     } > "$CREDENTIALS_TMP"
     chmod 600 "$CREDENTIALS_TMP"
@@ -203,11 +232,23 @@ write_credentials() {
     unset NAS_PASSWORD
 }
 
+cifs_mount_options() {
+    local version=$1
+    printf 'credentials=%s,vers=%s,uid=%s,gid=%s,forceuid,forcegid,file_mode=0664,dir_mode=0775,iocharset=utf8' \
+        "$CREDENTIALS_FILE" "$version" "$TARGET_UID" "$TARGET_GID"
+    if [[ -n ${SMB_SEC:-} ]]; then
+        printf ',sec=%s' "$SMB_SEC"
+    fi
+}
+
 attempt_mount() {
-    local version=$1 log_file
+    local version=$1 log_file options
     log_file=$(mktemp)
-    if mount -t cifs "$UNC" "$MOUNTPOINT" -o \
-        "credentials=$CREDENTIALS_FILE,vers=$version,uid=$TARGET_UID,gid=$TARGET_GID,forceuid,forcegid,file_mode=0664,dir_mode=0775" \
+    options=$(cifs_mount_options "$version")
+    # Force stable English diagnostics; Linux mount(2) does not expose a
+    # structured CIFS errno through the mount helper's process exit status.
+    if LC_ALL=C mount -t cifs "$UNC" "$MOUNTPOINT" -o \
+        "$options" \
         >"$log_file" 2>&1; then
         if [[ -s $log_file ]]; then
             cat -- "$log_file"
@@ -269,7 +310,7 @@ update_fstab() {
     cp -a -- "$fstab" "$backup"
     printf '已備份 /etc/fstab：%s\n' "$backup"
 
-    options="credentials=$CREDENTIALS_FILE,vers=$SMB_VERSION,uid=$TARGET_UID,gid=$TARGET_GID,forceuid,forcegid,file_mode=0664,dir_mode=0775,_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600"
+    options="$(cifs_mount_options "$SMB_VERSION"),_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600"
     line="$UNC $MOUNTPOINT cifs $options 0 0"
     tmp=$(mktemp /etc/fstab.tmp.XXXXXX)
     awk -v mp="$MOUNTPOINT" 'NF >= 2 && $1 !~ /^#/ && $2 == mp { next } { print }' "$fstab" > "$tmp"
